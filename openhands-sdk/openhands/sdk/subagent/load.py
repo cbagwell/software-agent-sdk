@@ -52,18 +52,34 @@ logger = get_logger(__name__)
 
 # Load failures keyed by agent name, so a lookup can raise the real cause instead
 # of only "Unknown agent '<name>'".
-_definition_errors: dict[str, AgentDefinitionError] = {}
+_definition_errors: dict[str, tuple[int, AgentDefinitionError]] = {}
 
 
-def record_definition_error(error: AgentDefinitionError) -> None:
-    if error.name:
-        _definition_errors[error.name] = error
+def record_definition_error(error: AgentDefinitionError, *, priority: int = 10) -> None:
+    """Record a load failure for a later lookup.
+
+    ``priority`` is the source's scan rank: lower wins when definitions share a
+    name, so the reported file is the one that would have won registration.
+    """
+    if not error.name:
+        return
+    existing = _definition_errors.get(error.name)
+    if existing is None:
+        _definition_errors[error.name] = (priority, error)
+        return
+    existing_priority, existing_error = existing
+    # A stale error for a deleted file must not block its replacement.
+    if priority < existing_priority or (
+        existing_error.source and not Path(existing_error.source).exists()
+    ):
+        _definition_errors[error.name] = (priority, error)
 
 
 def get_definition_error(name: str) -> AgentDefinitionError | None:
-    error = _definition_errors.get(name)
-    if error is None:
+    entry = _definition_errors.get(name)
+    if entry is None:
         return None
+    _, error = entry
     # A diagnostic must not outlive its file: if the definition was deleted (or
     # renamed) since the scan, fall back to "Unknown agent".
     if error.source and not Path(error.source).exists():
@@ -74,7 +90,7 @@ def get_definition_error(name: str) -> AgentDefinitionError | None:
 
 def forget_definition_errors_for_source(source: str) -> None:
     """Drop diagnostics recorded for a file that is being re-scanned."""
-    for name, error in list(_definition_errors.items()):
+    for name, (_, error) in list(_definition_errors.items()):
         if error.source == source:
             _definition_errors.pop(name, None)
 
@@ -120,6 +136,7 @@ def load_project_agents(
     return _load_agents_from_dirs(
         [project_dir / d for d in _FILE_BASED_AGENTS_DIR],
         record_errors=record_errors,
+        priority_base=0,
     )
 
 
@@ -140,6 +157,7 @@ def load_user_agents(*, record_errors: bool = True) -> list[AgentDefinition]:
     return _load_agents_from_dirs(
         [_user_agents_dir(d) for d in _FILE_BASED_AGENTS_DIR],
         record_errors=record_errors,
+        priority_base=2,
     )
 
 
@@ -156,7 +174,7 @@ def _user_agents_dir(relative: str) -> Path:
 
 
 def _load_agents_from_dirs(
-    dirs: list[Path], *, record_errors: bool = True
+    dirs: list[Path], *, record_errors: bool = True, priority_base: int = 0
 ) -> list[AgentDefinition]:
     """Load agents from multiple directories with first-wins deduplication.
 
@@ -165,8 +183,12 @@ def _load_agents_from_dirs(
     """
     seen_names: set[str] = set()
     result: list[AgentDefinition] = []
-    for agents_dir in dirs:
-        for agent_def in load_agents_from_dir(agents_dir, record_errors=record_errors):
+    for index, agents_dir in enumerate(dirs):
+        for agent_def in load_agents_from_dir(
+            agents_dir,
+            record_errors=record_errors,
+            priority=priority_base + index,
+        ):
             if agent_def.name not in seen_names:
                 seen_names.add(agent_def.name)
                 result.append(agent_def)
@@ -223,7 +245,11 @@ def discover_agents(
 
 
 def load_agents_from_dir(
-    agents_dir: Path, root: Path | None = None, *, record_errors: bool = True
+    agents_dir: Path,
+    root: Path | None = None,
+    *,
+    record_errors: bool = True,
+    priority: int = 10,
 ) -> list[AgentDefinition]:
     """Scans a directory for Markdown-based agent definitions.
 
@@ -239,6 +265,9 @@ def load_agents_from_dir(
             ``get_agent_factory`` lookup raises the cause. Read-only callers such
             as ``discover_agents`` pass False. Recorded errors are process-wide,
             like the registry they explain.
+        priority: Error-reporting rank when ``record_errors`` is true; lower ranks
+            win when definitions share a name. Project/user loaders set it from
+            directory order; direct callers use the lowest priority.
 
     Returns:
         A list of successfully instantiated AgentDefinition objects.
@@ -274,7 +303,7 @@ def load_agents_from_dir(
         except AgentDefinitionError as e:
             # Record it so a lookup raises the cause (file + field), not silence.
             if record_errors:
-                record_definition_error(e)
+                record_definition_error(e, priority=priority)
             logger.error(f"Invalid agent definition in {md_file}: {e}")
         except Exception:
             logger.warning(

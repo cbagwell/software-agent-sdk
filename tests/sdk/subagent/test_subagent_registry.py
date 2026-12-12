@@ -1217,6 +1217,62 @@ def test_deleted_broken_file_does_not_leave_stale_error(tmp_path: Path) -> None:
     assert agent.condenser.max_size == 600
 
 
+def test_duplicate_invalid_names_report_highest_priority(tmp_path: Path) -> None:
+    """Two invalid definitions with one name: report the higher-priority file."""
+    primary = tmp_path / ".agents" / "agents"
+    primary.mkdir(parents=True)
+    (primary / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  bogus: primary\n---\n\nPrompt.\n"
+    )
+    legacy = tmp_path / ".openhands" / "agents"
+    legacy.mkdir(parents=True)
+    (legacy / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  bogus: legacy\n---\n\nPrompt.\n"
+    )
+
+    with patch(
+        "openhands.sdk.subagent.load.Path.home", return_value=tmp_path / "no_user"
+    ):
+        register_file_agents(tmp_path)
+
+    with pytest.raises(AgentDefinitionError) as excinfo:
+        get_agent_factory("dup")
+
+    assert excinfo.value.source is not None
+    assert ".agents/agents" in excinfo.value.source
+    assert ".openhands/agents" not in excinfo.value.source
+
+
+def test_new_higher_priority_error_replaces_lower(tmp_path: Path) -> None:
+    """A project error replaces a user error recorded by an earlier scan."""
+    user_home = tmp_path / "home"
+    user_agents = user_home / ".agents" / "agents"
+    user_agents.mkdir(parents=True)
+    (user_agents / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  bogus: user\n---\n\nPrompt.\n"
+    )
+
+    with patch("openhands.sdk.subagent.load.Path.home", return_value=user_home):
+        register_file_agents(tmp_path)
+    with pytest.raises(AgentDefinitionError) as excinfo:
+        get_agent_factory("dup")
+    assert excinfo.value.source is not None
+    assert Path(excinfo.value.source) == user_agents / "dup.md"
+
+    project_agents = tmp_path / ".agents" / "agents"
+    project_agents.mkdir(parents=True)
+    (project_agents / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  bogus: project\n---\n\nPrompt.\n"
+    )
+
+    with patch("openhands.sdk.subagent.load.Path.home", return_value=user_home):
+        register_file_agents(tmp_path)
+    with pytest.raises(AgentDefinitionError) as excinfo:
+        get_agent_factory("dup")
+    assert excinfo.value.source is not None
+    assert Path(excinfo.value.source) == project_agents / "dup.md"
+
+
 def test_frontmatter_condenser_inline_llm_preserved(tmp_path: Path) -> None:
     """A legacy full spec keeps its dedicated summarizer LLM through the factory."""
     registered = _register_yaml_agent(

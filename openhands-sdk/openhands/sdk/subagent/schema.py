@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -262,6 +263,10 @@ _SUMMARIZING_CONDENSER_KINDS: Final[set[str]] = {
     "LLMSummarizingCondenser",
 }
 
+# Parse ``enabled`` with pydantic's bool rules (YAML quoting, 0/1, yes/no) before
+# dispatching, so a quoted "false" disables every condenser shape consistently.
+_ENABLED_ADAPTER: Final[TypeAdapter[bool]] = TypeAdapter(bool)
+
 
 def _condenser_validation_error(
     exc: ValidationError, *, name: str, source: str
@@ -305,7 +310,19 @@ def _extract_condenser(
             field="condenser",
         )
     if isinstance(raw, dict):
-        enabled_off = raw.get("enabled") is False
+        enabled = True
+        if "enabled" in raw:
+            try:
+                enabled = _ENABLED_ADAPTER.validate_python(raw["enabled"])
+            except ValidationError as e:
+                raise AgentDefinitionError(
+                    f"Invalid condenser in {source} (agent '{name}'): field "
+                    f"'enabled': {e.errors()[0]['msg']}",
+                    name=name,
+                    source=source,
+                    field="enabled",
+                ) from e
+        enabled_off = not enabled
         kind = raw.get("kind")
         if kind is not None and not isinstance(kind, str):
             if enabled_off:
@@ -335,16 +352,16 @@ def _extract_condenser(
         if is_full_spec:
             # Full spec (e.g. NoOpCondenser, or a legacy inline-llm mapping);
             # normalize our settings spelling to the real condenser kind.
-            spec = (
-                {**raw, "kind": "LLMSummarizingCondenser"}
-                if kind == "llm_summarizing"
-                else raw
-            )
+            # ``enabled`` is a sub-agent tuning control, not a condenser field.
+            spec = {k: v for k, v in raw.items() if k != "enabled"}
+            if kind == "llm_summarizing":
+                spec["kind"] = "LLMSummarizingCondenser"
             try:
                 return CondenserBase.model_validate(spec)
             except ValidationError as e:
                 raise _condenser_validation_error(e, name=name, source=source) from e
-        tuning = {k: v for k, v in raw.items() if k != "kind"}
+        tuning = {k: v for k, v in raw.items() if k not in ("kind", "enabled")}
+        tuning["enabled"] = enabled
         try:
             return SubAgentCondenserSettings.model_validate(tuning)
         except ValidationError as e:

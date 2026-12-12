@@ -771,6 +771,55 @@ class TestAgentDefinitionCondenserMapping:
         assert isinstance(condenser, SubAgentCondenserSettings)
         assert condenser.enabled is False
 
+    def test_quoted_false_disables_tuning_mapping(self, tmp_path: Path):
+        agent_md = tmp_path / "off.md"
+        agent_md.write_text(
+            "---\nname: off\ncondenser:\n  max_size: 600\n"
+            '  enabled: "false"\n---\n\nPrompt.\n'
+        )
+
+        condenser = AgentDefinition.load(agent_md).condenser
+
+        assert isinstance(condenser, SubAgentCondenserSettings)
+        assert condenser.enabled is False
+
+    def test_quoted_false_disables_full_spec(self, tmp_path: Path):
+        """YAML quoting must not bypass enabled: false on a dedicated-LLM spec."""
+        agent_md = tmp_path / "off.md"
+        agent_md.write_text(
+            "---\nname: off\ncondenser:\n  kind: LLMSummarizingCondenser\n"
+            "  max_size: 600\n  llm:\n    model: gpt-4o\n"
+            '  enabled: "false"\n---\n\nPrompt.\n'
+        )
+
+        assert isinstance(AgentDefinition.load(agent_md).condenser, NoOpCondenser)
+
+    def test_quoted_true_keeps_full_spec(self, tmp_path: Path):
+        agent_md = tmp_path / "on.md"
+        agent_md.write_text(
+            "---\nname: on\ncondenser:\n  kind: LLMSummarizingCondenser\n"
+            "  max_size: 600\n  llm:\n    model: gpt-4o\n"
+            '  enabled: "true"\n---\n\nPrompt.\n'
+        )
+
+        condenser = AgentDefinition.load(agent_md).condenser
+
+        assert isinstance(condenser, LLMSummarizingCondenser)
+        assert condenser.max_size == 600
+
+    def test_invalid_enabled_names_field(self, tmp_path: Path):
+        agent_md = tmp_path / "bad.md"
+        agent_md.write_text(
+            "---\nname: bad\ncondenser:\n  max_size: 600\n"
+            '  enabled: "maybe"\n---\n\nPrompt.\n'
+        )
+
+        with pytest.raises(AgentDefinitionError) as excinfo:
+            AgentDefinition.load(agent_md)
+
+        assert excinfo.value.field == "enabled"
+        assert "valid boolean" in str(excinfo.value)
+
     def test_enabled_false_with_inline_llm_builds_noop(self, tmp_path: Path):
         """``enabled: false`` wins even when a full spec carries its own LLM."""
         agent_md = tmp_path / "off.md"
